@@ -252,3 +252,40 @@ func TestYandexDateSearchIgnoresServerSentFilters(t *testing.T) {
 		t.Fatal("date search changed Seen flags")
 	}
 }
+
+func TestSearchPreviewFailureRetainsCompletedPrefix(t *testing.T) {
+	f := testutil.NewIMAP(t)
+	a, _ := f.Account(t, "partial", []string{testutil.Plain, testutil.Plain, testutil.Plain})
+	f.UnavailableSections.Store(uint32(2), true)
+	pool := NewPool(f.Cipher, f.Roots)
+	t.Cleanup(pool.Close)
+	p := &Provider{Pool: pool}
+	q := domain.SearchQuery{Folder: "INBOX", Limit: 100, Preview: true}
+	first, err := p.Search(t.Context(), a, q, domain.Position{})
+	if err == nil || len(first.Messages) != 1 || first.Messages[0].UID != 3 || first.Next.BeforeUID != 3 || first.Next.Done {
+		t.Fatalf("failed preview lost progress or skipped failed UID: %+v, %v", first, err)
+	}
+	f.UnavailableSections.Delete(uint32(2))
+	second, err := p.Search(t.Context(), a, q, first.Next)
+	if err != nil || len(second.Messages) != 2 || second.Messages[0].UID != 2 || second.Messages[1].UID != 1 || !second.Next.Done {
+		t.Fatalf("failed UID was not retried: %+v, %v", second, err)
+	}
+}
+
+func TestSearchYieldsBeforeDeadlineWithoutSkippingUIDs(t *testing.T) {
+	f := testutil.NewIMAP(t)
+	a, _ := f.Account(t, "budget", []string{testutil.Plain, testutil.Plain, testutil.Plain})
+	pool := NewPool(f.Cipher, f.Roots)
+	t.Cleanup(pool.Close)
+	p := &Provider{Pool: pool}
+	pos := domain.Position{}
+	for want := uint32(3); want > 0; want-- {
+		ctx, cancel := context.WithTimeout(t.Context(), 750*time.Millisecond)
+		page, err := p.Search(ctx, a, domain.SearchQuery{Folder: "INBOX", Limit: 100, Preview: true}, pos)
+		cancel()
+		if err != nil || len(page.Messages) != 1 || page.Messages[0].UID != want || page.Next.BeforeUID != want || page.Next.Done != (want == 1) {
+			t.Fatalf("budget page: %+v, %v", page, err)
+		}
+		pos = page.Next
+	}
+}

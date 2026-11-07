@@ -173,7 +173,12 @@ func (s *Service) Search(ctx context.Context, q domain.SearchQuery) (domain.Sear
 			page := &result.pages[j]
 			if page.err != nil {
 				out.Errors = append(out.Errors, domain.AccountError{Account: a.Alias, Folder: page.folder, Error: safeError(page.err)})
-				continue
+				// A provider may finish several messages before a later fetch fails.
+				// Merge that prefix and retain the first unfinished UID for retry.
+				if len(page.page.Messages) == 0 {
+					continue
+				}
+				page.page.Next.Done = false
 			}
 			if page.page.UnavailableDates > 0 {
 				out.Warnings = append(out.Warnings, domain.AccountError{Account: a.Alias, Folder: page.folder, Error: fmt.Sprintf("Date unavailable for %d messages; message bodies are unavailable at the provider", page.page.UnavailableDates)})
@@ -272,6 +277,11 @@ func (s *Service) searchAccount(ctx context.Context, a domain.Account, q domain.
 		result.pages = append(result.pages, folderPage{folder: folder, page: page, err: err})
 		if err != nil && ctx.Err() != nil {
 			break // This folder's error already reports the expired account deadline.
+		}
+		if q.Preview && len(page.Messages) > 0 {
+			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < time.Second {
+				break // Return progress before starting another mailbox on an exhausted budget.
+			}
 		}
 	}
 	return result

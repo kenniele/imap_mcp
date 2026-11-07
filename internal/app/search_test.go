@@ -366,3 +366,63 @@ var errStore = errors.New("controlled store failure")
 type errorStore struct{}
 
 func (errorStore) List(context.Context) ([]domain.Account, error) { return nil, errStore }
+
+// A late provider failure must not discard messages already read on that page.
+type partialPageProvider struct{ app.MailProvider }
+
+func (p partialPageProvider) Search(ctx context.Context, a domain.Account, q domain.SearchQuery, pos domain.Position) (domain.Page, error) {
+	page, err := p.MailProvider.Search(ctx, a, q, pos)
+	if err == nil && q.Folder == "INBOX" && pos.BeforeUID == 0 && len(page.Messages) > 1 {
+		page.Messages = page.Messages[:1]
+		page.Next = domain.Position{BeforeUID: page.Messages[0].UID, UIDValidity: page.Start.UIDValidity}
+		return page, context.DeadlineExceeded
+	}
+	return page, err
+}
+
+func TestPartialFolderFailurePreservesMessagesAndCursor(t *testing.T) {
+	for _, limit := range []int{1, 100} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			f := testutil.NewIMAP(t)
+			a, user := f.Account(t, "one", []string{testutil.Plain, testutil.HTML, testutil.Multipart})
+			f.AppendFolder(t, user, "Sent", testutil.Plain)
+			pool := imap.NewPool(f.Cipher, f.Roots)
+			t.Cleanup(pool.Close)
+			service := app.New(store{a}, partialPageProvider{&imap.Provider{Pool: pool}}, f.Cipher)
+			q := domain.SearchQuery{Limit: limit}
+			seen := map[string]bool{}
+			for i := 0; i < 10; i++ {
+				result, err := service.Search(t.Context(), q)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if i == 0 {
+					if len(result.Errors) != 1 {
+						t.Fatalf("missing partial error: %+v", result)
+					}
+					found := false
+					for _, m := range result.Messages {
+						found = found || m.Folder == "INBOX" && m.UID == 3
+					}
+					if !found {
+						t.Fatal("successfully read message discarded on timeout")
+					}
+				}
+				for _, m := range result.Messages {
+					if seen[m.ID] {
+						t.Fatalf("duplicate %s", m.ID)
+					}
+					seen[m.ID] = true
+				}
+				if result.NextCursor == "" {
+					if len(seen) != 4 {
+						t.Fatalf("lost messages: %v", seen)
+					}
+					return
+				}
+				q.Cursor = result.NextCursor
+			}
+			t.Fatal("pagination did not terminate")
+		})
+	}
+}

@@ -108,13 +108,22 @@ func (p *Provider) Search(ctx context.Context, a domain.Account, q domain.Search
 		}
 		processed := 0
 		for _, uid := range candidates {
-			processed++
-			out.Next.BeforeUID = uint32(uid)
+			// Leave time to encode and return a continuation rather than timing out
+			// after reading a large folder. Always attempt at least one UID.
+			if q.Preview && processed > 0 {
+				if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < time.Second {
+					break
+				}
+			}
 			m, ok := byUID[uint32(uid)]
 			if !ok {
+				processed++
+				out.Next.BeforeUID = uint32(uid)
 				continue
 			}
 			if !matches(m, q) {
+				processed++
+				out.Next.BeforeUID = uint32(uid)
 				continue
 			}
 			if q.Preview {
@@ -124,6 +133,8 @@ func (p *Provider) Search(ctx context.Context, a domain.Account, q domain.Search
 				}
 			}
 			out.Messages = append(out.Messages, m)
+			processed++
+			out.Next.BeforeUID = uint32(uid)
 			if len(out.Messages) >= q.Limit+1 {
 				break
 			}

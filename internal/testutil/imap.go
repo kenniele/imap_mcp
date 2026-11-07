@@ -37,6 +37,7 @@ type Fixture struct {
 	EnvelopeReads         atomic.Int32
 	MaxEnvelopeBatch      atomic.Int32
 	UnavailableBodies     sync.Map
+	UnavailableSections   sync.Map
 	AbortUnavailableFetch bool
 	Delays                sync.Map
 	ListEntries           []imaplib.ListData
@@ -76,6 +77,17 @@ func (s *auditingSession) Search(kind imapserver.NumKind, c *imaplib.SearchCrite
 	return s.Session.Search(kind, c, o)
 }
 func (s *auditingSession) Fetch(w *imapserver.FetchWriter, n imaplib.NumSet, o *imaplib.FetchOptions) error {
+	if len(o.BodySection) > 0 {
+		if set, ok := n.(imaplib.UIDSet); ok {
+			if nums, ok := set.Nums(); ok {
+				for _, uid := range nums {
+					if unavailable, _ := s.fixture.UnavailableSections.Load(uint32(uid)); unavailable == true {
+						return &imaplib.Error{Type: imaplib.StatusResponseTypeNo, Code: imaplib.ResponseCodeUnavailable, Text: "section unavailable"}
+					}
+				}
+			}
+		}
+	}
 	if set, ok := n.(imaplib.UIDSet); ok && o.Envelope && o.BodyStructure == nil && len(o.BodySection) == 0 {
 		if nums, ok := set.Nums(); ok {
 			count := int32(len(nums))
