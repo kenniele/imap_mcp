@@ -1,0 +1,23 @@
+name: rollback
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: imap-mcp-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy-application.yml
+    with:
+      project: imap_mcp
+      operation: rollback
+      api_url: ${{ vars.DEPLOY_API_URL }}

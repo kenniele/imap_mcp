@@ -68,6 +68,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      app_digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v6
       - uses: docker/setup-buildx-action@v3
@@ -75,8 +77,9 @@ jobs:
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          password: ${{ github.token }}
       - uses: docker/build-push-action@v6
+        id: build
         with:
           context: .
           push: true
@@ -88,39 +91,11 @@ jobs:
 
   deploy:
     needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v6
-      - name: Upload and deploy release over SSH
-        env:
-          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
-          SSH_USER: ${{ secrets.DEPLOY_USER }}
-          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
-          SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
-          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
-          RELEASE_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          : "${SSH_KEY:?set DEPLOY_SSH_KEY}"
-          : "${SSH_HOST:?set DEPLOY_HOST}"
-          : "${SSH_USER:?set DEPLOY_USER}"
-          : "${SSH_KNOWN_HOSTS:?set DEPLOY_KNOWN_HOSTS to the verified server host key}"
-          port="${SSH_PORT:-22}"
-          root="${DEPLOY_PATH:?set DEPLOY_PATH}"
-          [[ "$root" =~ ^/[a-zA-Z0-9_./-]+$ ]] && [[ "$root" != / ]]
-          [[ "$port" =~ ^[0-9]+$ ]] && [[ "$SSH_USER" =~ ^[a-zA-Z0-9_-]+$ ]]
-          [[ "$SSH_HOST" =~ ^[a-zA-Z0-9.:-]+$ ]]
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
-          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/id_deploy ~/.ssh/known_hosts
-          ssh_options=(-i ~/.ssh/id_deploy -p "$port" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=3)
-          remote="$SSH_USER@$SSH_HOST"
-          incoming="$root/deploy/releases/$RELEASE_SHA"
-          ssh "${ssh_options[@]}" "$remote" "mkdir -p '$incoming'"
-          scp -i ~/.ssh/id_deploy -P "$port" -o BatchMode=yes -o StrictHostKeyChecking=yes \
-            deploy/docker-compose.prod.yml deploy/release.sh "$remote:$incoming/"
-          ssh "${ssh_options[@]}" "$remote" \
-            "bash '$incoming/release.sh' '$root' '$IMAGE:$RELEASE_SHA'"
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy-application.yml
+    with:
+      project: imap_mcp
+      app_digest: ${{ needs.build.outputs.app_digest }}
+      api_url: ${{ vars.DEPLOY_API_URL }}

@@ -142,7 +142,7 @@ Overlay задаёт базе alias `imap-mcp-db` и использует его
 **Статический Bearer не является способом подключения приватной почты к ChatGPT UI.** Он подходит SDK-клиентам и MCP Inspector, которые умеют отправить заданный Authorization header.
 Для ChatGPT добавлен встроенный режим `AUTH_MODE=oauth` с входом владельца,
 PKCE S256, refresh/revoke и сохранением хешей токенов в PostgreSQL.
-Настройка `.env`, общего Caddy, GitHub Actions → GHCR → SSH и подключение ChatGPT
+Настройка `.env`, общего Caddy, GitHub Actions → GHCR → API деплоя и подключение ChatGPT
 описаны в [docs/deployment.md](docs/deployment.md). Готовый prod Compose использует
 прежний volume проекта `imap_mcp` и отдельный alias базы `imap-mcp-db`.
 

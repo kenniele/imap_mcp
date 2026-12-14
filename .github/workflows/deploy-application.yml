@@ -1,0 +1,89 @@
+name: Apply an application release
+on:
+  workflow_call:
+    inputs:
+      project:
+        type: string
+        required: true
+      api_url:
+        type: string
+        required: true
+      operation:
+        type: string
+        default: deploy
+      app_digest:
+        type: string
+      web_digest:
+        type: string
+      backup_digest:
+        type: string
+
+permissions:
+  id-token: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 34
+    steps:
+      - name: Request deployment and wait for server-side verification
+        uses: actions/github-script@v8
+        env:
+          API_URL: ${{ inputs.api_url }}
+          PROJECT: ${{ inputs.project }}
+          OPERATION: ${{ inputs.operation }}
+          APP_DIGEST: ${{ inputs.app_digest }}
+          WEB_DIGEST: ${{ inputs.web_digest }}
+          BACKUP_DIGEST: ${{ inputs.backup_digest }}
+        with:
+          script: |
+            const { API_URL, PROJECT, OPERATION } = process.env;
+            if (!API_URL || !API_URL.startsWith('https://') || new URL(API_URL).origin !== API_URL)
+              throw new Error('DEPLOY_API_URL must be an HTTPS origin without a trailing slash');
+            if (!/^[a-z0-9_-]+$/.test(PROJECT) || !['deploy','rollback'].includes(OPERATION))
+              throw new Error('Invalid application or operation');
+            const data = {commit: context.sha};
+            if (OPERATION === 'deploy') {
+              data.images = {};
+              for (const role of ['app','web','backup']) {
+                const value = process.env[role.toUpperCase()+'_DIGEST'];
+                if (value) data.images[role] = value;
+              }
+            }
+            const sleep = ms => new Promise(resolve => setTimeout(resolve,ms));
+            let token, refresh = 0;
+            async function send(path, payload) {
+              for (let attempt=0; attempt<4; attempt++) {
+                if (Date.now() >= refresh) {
+                  token = await core.getIDToken(API_URL);
+                  refresh = Date.now() + 120000;
+                }
+                let response;
+                try {
+                  response = await fetch(API_URL + '/v1/' + path, {
+                    method: payload ? 'POST' : 'GET',
+                    redirect: 'error', signal: AbortSignal.timeout(20000),
+                    headers: {Authorization:'Bearer '+token,'Content-Type':'application/json'},
+                    body: payload ? JSON.stringify(payload) : undefined
+                  });
+                } catch {
+                  if (attempt === 3) throw new Error('Deploy API unavailable. Check release history before retrying.');
+                }
+                if (response?.ok) return response.json();
+                if (response && response.status < 500 && response.status !== 429)
+                  throw new Error('Deploy API rejected request: HTTP ' + response.status);
+                await sleep(2000 * (attempt+1));
+              }
+              throw new Error('Deploy API unavailable. Check release history before retrying.');
+            }
+            let job = await send('projects/'+PROJECT+'/'+OPERATION,data);
+            const id = job.id;
+            if (!/^[0-9a-f]{32}$/.test(id)) throw new Error('Invalid deployment ID');
+            core.info(PROJECT+' '+OPERATION+' '+id);
+            while (job.status === 'running') {
+              await sleep(6000);
+              job = await send('deployments/'+id);
+              if (job.id !== id) throw new Error('Mismatched deployment ID');
+            }
+            if (job.status !== 'succeeded') throw new Error('Release '+id+' failed or interrupted. Inspect the VPS journal.');
+            core.info('Release '+id+' verified');
