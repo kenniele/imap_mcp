@@ -2,16 +2,16 @@ package imap
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"io"
-	"mime/quotedprintable"
+	"log/slog"
 	"strings"
 
 	"mail-mcp/internal/domain"
 
 	imaplib "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
+	"github.com/emersion/go-message"
 )
 
 func (p *Provider) Attachment(ctx context.Context, a domain.Account, q domain.AttachmentRequest) (out domain.AttachmentFile, err error) {
@@ -61,7 +61,7 @@ func (p *Provider) Attachment(ctx context.Context, a domain.Account, q domain.At
 
 // Bound the on-wire MIME literal independently of the decoded document.
 func transferLimit(encoding string) (int64, error) {
-	switch strings.ToLower(encoding) {
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "base64":
 		return 30 << 20, nil // includes MIME line breaks
 	case "quoted-printable":
@@ -74,16 +74,16 @@ func transferLimit(encoding string) (int64, error) {
 }
 
 func decodeAttachment(r io.Reader, encoding string) ([]byte, error) {
-	switch strings.ToLower(encoding) {
-	case "base64":
-		r = base64.NewDecoder(base64.StdEncoding, r)
-	case "quoted-printable":
-		r = quotedprintable.NewReader(r)
-	case "", "7bit", "8bit", "binary":
-	default:
+	// Use the same MIME decoder as message bodies, including indented base64
+	// lines. Charset conversion belongs to the text document reader.
+	var h message.Header
+	h.Set("Content-Type", "application/octet-stream")
+	h.Set("Content-Transfer-Encoding", strings.TrimSpace(encoding))
+	entity, err := message.New(h, r)
+	if err != nil {
 		return nil, domain.ErrAttachmentEncoding
 	}
-	data, err := io.ReadAll(io.LimitReader(r, domain.MaxAttachmentSize+1))
+	data, err := io.ReadAll(io.LimitReader(entity.Body, domain.MaxAttachmentSize+1))
 	if err != nil {
 		return nil, domain.ErrAttachmentEncoding
 	}
@@ -101,9 +101,9 @@ func fetchAttachment(ctx context.Context, c *connection, uid imaplib.UID, sectio
 	if int64(part.Size) > limit {
 		return nil, domain.ErrAttachmentSize
 	}
-	// An extra byte guards against underreported sizes. Never parse a prefix
-	// of a larger file as though it were the complete document.
-	section.Partial = &imaplib.SectionPartial{Size: int64(part.Size) + 1}
+	// BODYSTRUCTURE octets may be approximate or unknown. Request one byte
+	// beyond the transfer budget so an underreported size cannot truncate a file.
+	section.Partial = &imaplib.SectionPartial{Size: limit + 1}
 	return step(ctx, "uid_fetch_attachment", func() ([]byte, error) {
 		cmd := c.client.Fetch(imaplib.UIDSetNum(uid), &imaplib.FetchOptions{UID: true, BodySection: []*imaplib.FetchItemBodySection{section}})
 		defer cmd.Close()
@@ -117,17 +117,25 @@ func fetchAttachment(ctx context.Context, c *connection, uid imaplib.UID, sectio
 				case imapclient.FetchItemDataUID:
 					got = v.UID
 				case imapclient.FetchItemDataBodySection:
-					if v.Literal == nil || !v.MatchCommand(section) {
+					if v.Literal == nil {
 						continue
 					}
-					if found || v.Literal.Size() != int64(part.Size) {
+					if v.Literal.Size() > limit {
 						// Do not drain an unexpectedly large literal on Close.
 						_ = c.conn.Close()
+						return nil, domain.ErrAttachmentSize
+					}
+					if found || !v.MatchCommand(section) {
+						_ = c.conn.Close()
 						return nil, domain.ErrAttachmentEncoding
+					}
+					if delta := v.Literal.Size() - int64(part.Size); delta != 0 {
+						slog.DebugContext(ctx, "attachment size differs from BODYSTRUCTURE", append(traceAttrs(ctx), "size_delta_bytes", delta)...)
 					}
 					hasPart, found = true, true
 					data, err = decodeAttachment(v.Literal, part.Encoding)
 					if err != nil {
+						_ = c.conn.Close()
 						return nil, err
 					}
 				}

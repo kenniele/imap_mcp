@@ -1,18 +1,24 @@
 package imap
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"mail-mcp/internal/domain"
 	"mail-mcp/internal/testutil"
 
 	imaplib "github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
 )
 
 func TestAttachmentLimits(t *testing.T) {
@@ -114,11 +120,84 @@ func TestInlineTextHeader(t *testing.T) {
 	}
 }
 
+func TestIndentedBase64(t *testing.T) {
+	got, err := decodeAttachment(strings.NewReader("YWJj\r\n \tZGVm\r\n"), "base64")
+	if err != nil || string(got) != "abcdef" {
+		t.Fatal("MIME continuation whitespace prevented decoding")
+	}
+}
+
 func TestMalformedTransfer(t *testing.T) {
 	for _, enc := range []string{"base64", "unknown"} {
 		b, err := decodeAttachment(strings.NewReader("private!!!"), enc)
 		if b != nil || !errors.Is(err, domain.ErrAttachmentEncoding) {
 			t.Fatal("expected safe decoding error")
 		}
+	}
+}
+
+func TestAttachmentTransferSize(t *testing.T) {
+	// Serve a complete base64 literal while varying only the size advertised
+	// by BODYSTRUCTURE. A shorter partial fetch must not become a valid prefix.
+	for _, tc := range []struct {
+		name     string
+		reported uint32
+	}{
+		{"exact", 20},
+		{"overreported", 22},
+		{"underreported", 7},
+		{"unknown", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := testutil.NewIMAP(t)
+			account, _ := f.Account(t, "study", []string{testutil.Multipart})
+			pool := NewPool(f.Cipher, f.Roots)
+			defer pool.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			c, err := pool.Acquire(ctx, account)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Invalidate(account, c)
+			if _, err := selectFolder(ctx, c, "INBOX", 0); err != nil {
+				t.Fatal(err)
+			}
+			section := &imaplib.FetchItemBodySection{Peek: true, Part: []int{2}}
+			part := &imaplib.BodyStructureSinglePart{Size: tc.reported, Encoding: "BASE64"}
+			data, err := fetchAttachment(ctx, c, 1, section, part)
+			if err != nil || string(data) != "binary-secret" {
+				t.Fatalf("incomplete attachment, decoded bytes=%d encoding error=%t", len(data), errors.Is(err, domain.ErrAttachmentEncoding))
+			}
+		})
+	}
+}
+
+func TestAttachmentRejectsOversizeLiteral(t *testing.T) {
+	client, server := net.Pipe()
+	deadline := time.Now().Add(3 * time.Second)
+	_ = client.SetDeadline(deadline)
+	_ = server.SetDeadline(deadline)
+	c := &connection{client: imapclient.New(client, nil), conn: client}
+	defer c.close()
+	defer server.Close()
+	go func() {
+		defer server.Close()
+		_, _ = fmt.Fprint(server, "* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
+		line, _ := bufio.NewReader(server).ReadString('\n')
+		if strings.Contains(line, "UID FETCH 1 ") && strings.Contains(line, "BODY.PEEK[2]") {
+			// The server announces an oversized response and sends no payload.
+			_, _ = fmt.Fprintf(server, "* 1 FETCH (UID 1 BODY[2]<0> {%d}\r\n", domain.MaxAttachmentSize+1)
+			_, _ = io.Copy(io.Discard, server)
+		}
+	}()
+	if err := c.client.WaitGreeting(); err != nil {
+		t.Fatal(err)
+	}
+	section := &imaplib.FetchItemBodySection{Peek: true, Part: []int{2}}
+	part := &imaplib.BodyStructureSinglePart{Size: 64, Encoding: "binary"}
+	data, err := fetchAttachment(t.Context(), c, 1, section, part)
+	if data != nil || !errors.Is(err, domain.ErrAttachmentSize) {
+		t.Fatalf("expected size rejection, got %v", err)
 	}
 }
