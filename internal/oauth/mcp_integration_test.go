@@ -76,7 +76,7 @@ func TestOAuthToMailMCP(t *testing.T) {
 	}
 	defer session.Close()
 	listed, err := session.ListTools(ctx, nil)
-	if err != nil || len(listed.Tools) != 6 {
+	if err != nil || len(listed.Tools) != 7 {
 		t.Fatalf("tools after OAuth: %v", err)
 	}
 	for _, tool := range listed.Tools {

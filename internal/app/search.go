@@ -19,6 +19,7 @@ import (
 )
 
 type MailProvider interface {
+	Attachment(context.Context, domain.Account, domain.AttachmentRequest) (domain.AttachmentFile, error)
 	Folders(context.Context, domain.Account) ([]domain.Folder, error)
 	Search(context.Context, domain.Account, domain.SearchQuery, domain.Position) (domain.Page, error)
 	Get(context.Context, domain.Account, string, uint32, uint32, bool) (domain.Content, error)
@@ -26,6 +27,7 @@ type MailProvider interface {
 	Test(context.Context, domain.Account) error
 }
 type Service struct {
+	attachmentSlots                chan struct{}
 	Store                          AccountStore
 	Mail                           MailProvider
 	Cipher                         *secrets.Cipher
@@ -33,7 +35,11 @@ type Service struct {
 }
 
 func New(store AccountStore, mail MailProvider, cipher *secrets.Cipher) *Service {
-	return &Service{store, mail, cipher, 15 * time.Second, 10 * time.Second}
+	return &Service{
+		Store: store, Mail: mail, Cipher: cipher,
+		RequestTimeout: 15 * time.Second, AccountTimeout: 10 * time.Second,
+		attachmentSlots: make(chan struct{}, 2),
+	}
 }
 
 type cursorState struct {

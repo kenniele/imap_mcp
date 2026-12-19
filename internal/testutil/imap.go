@@ -32,6 +32,7 @@ type Fixture struct {
 	Port                  int
 	Server                *imapmemserver.Server
 	InvalidRead           atomic.Bool
+	OnBodySection         func(*imaplib.FetchItemBodySection)
 	Sessions              atomic.Int32
 	DateReads             atomic.Int32
 	EnvelopeReads         atomic.Int32
@@ -124,6 +125,9 @@ func (s *auditingSession) Fetch(w *imapserver.FetchWriter, n imaplib.NumSet, o *
 		s.fixture.InvalidRead.Store(true)
 	}
 	for _, body := range o.BodySection {
+		if s.fixture.OnBodySection != nil {
+			s.fixture.OnBodySection(body)
+		}
 		if !body.Peek {
 			s.fixture.InvalidRead.Store(true)
 		}

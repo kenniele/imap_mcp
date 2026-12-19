@@ -30,8 +30,12 @@ func fetchMetadata(ctx context.Context, c *connection, uids []imaplib.UID) ([]*i
 	}
 	return msgs, nil
 }
+func mailID(alias, folder string, uid imaplib.UID) string {
+	return fmt.Sprintf("%s:%s:%d", alias, folder, uid)
+}
+
 func summary(a domain.Account, folder string, validity uint32, buf *imapclient.FetchMessageBuffer) domain.Message {
-	m := domain.Message{Account: a.Alias, ID: fmt.Sprintf("%s:%s:%d", a.Alias, folder, buf.UID), Folder: folder, UID: uint32(buf.UID), UIDValidity: validity, From: []domain.Address{}, To: []domain.Address{}, Date: buf.InternalDate}
+	m := domain.Message{Account: a.Alias, ID: mailID(a.Alias, folder, buf.UID), Folder: folder, UID: uint32(buf.UID), UIDValidity: validity, From: []domain.Address{}, To: []domain.Address{}, Date: buf.InternalDate}
 	if e := buf.Envelope; e != nil {
 		m.Subject = e.Subject
 		m.MessageID = messageID(e.MessageID)
@@ -76,36 +80,66 @@ type textPart struct {
 	size  uint32
 }
 
-func bodyParts(bs imaplib.BodyStructure, id string) ([]textPart, []domain.Attachment) {
+type attachmentPart struct {
+	domain.Attachment
+	path   []int
+	single *imaplib.BodyStructureSinglePart
+}
+
+// Some IMAP servers return raw RFC 2231 parameters instead of decoding
+// filename* or name*0*/name*1*. Even a broken filename marks a file.
+func fileParam(params map[string]string, key string) (string, bool) {
+	if name, ok := params[key]; ok && name != "" {
+		return name, true
+	}
+	for k := range params {
+		if strings.HasPrefix(k, key+"*") {
+			_, decoded, _ := mime.ParseMediaType(mime.FormatMediaType("inline", params))
+			return decoded[key], true
+		}
+	}
+	return "", false
+}
+
+func bodyParts(bs imaplib.BodyStructure, id string) ([]textPart, []attachmentPart) {
 	parts := []textPart{}
-	atts := []domain.Attachment{}
+	atts := []attachmentPart{}
 	if bs == nil {
 		return parts, atts
 	}
 	decoder := mime.WordDecoder{CharsetReader: charset.Reader}
 	bs.Walk(func(path []int, bs imaplib.BodyStructure) bool {
 		disposition := bs.Disposition()
-		attached := disposition != nil && strings.EqualFold(disposition.Value, "attachment")
-		if multi, ok := bs.(*imaplib.BodyStructureMultiPart); ok {
-			_ = multi
-			if attached {
-				partID := partPath(path)
-				atts = append(atts, domain.Attachment{ContentType: bs.MediaType(), ID: id + ":" + partID})
-				return false
-			}
-			return true
+		var filename string
+		var attached, named bool
+		if disposition != nil {
+			filename, named = fileParam(disposition.Params, "filename")
+			attached = strings.EqualFold(disposition.Value, "attachment")
 		}
 		single, ok := bs.(*imaplib.BodyStructureSinglePart)
-		if !ok {
-			return false
+		if ok {
+			if !named {
+				filename, named = fileParam(single.Params, "name")
+			}
+		} else {
+			// A bare NAME on the root multipart describes the whole message.
+			if multi, ok := bs.(*imaplib.BodyStructureMultiPart); ok && multi.Extended != nil && !named && (len(path) > 0 || disposition != nil) {
+				filename, named = fileParam(multi.Extended.Params, "name")
+			}
+			if !attached && !named {
+				return true
+			}
 		}
-		filename := single.Filename()
 		if decoded, err := decoder.DecodeHeader(filename); err == nil {
 			filename = decoded
 		}
-		media := single.MediaType()
-		if attached || filename != "" || (media != "text/plain" && media != "text/html") {
-			atts = append(atts, domain.Attachment{Filename: filename, ContentType: media, Size: single.Size, ID: id + ":" + partPath(path)})
+		media := bs.MediaType()
+		if attached || named || (media != "text/plain" && media != "text/html") {
+			att := domain.Attachment{Filename: filename, ContentType: media, ID: id + ":" + partPath(path)}
+			if single != nil {
+				att.Size = single.Size
+			}
+			atts = append(atts, attachmentPart{Attachment: att, path: append([]int(nil), path...), single: single})
 			return false
 		}
 		parts = append(parts, textPart{append([]int(nil), path...), media, single.Size})
@@ -113,6 +147,34 @@ func bodyParts(bs imaplib.BodyStructure, id string) ([]textPart, []domain.Attach
 	})
 	return parts, atts
 }
+
+// Check the MIME header already fetched for previews and body text before
+// requesting any payload, in case BODYSTRUCTURE omitted file parameters.
+func inlineTextHeader(h []byte) bool {
+	if len(h) >= 16*1024 && !bytes.HasSuffix(h, []byte("\r\n\r\n")) {
+		return false
+	}
+	msg, err := mail.ReadMessage(bytes.NewReader(h))
+	if err != nil {
+		return false
+	}
+	for _, field := range []string{"Content-Type", "Content-Disposition"} {
+		for _, raw := range msg.Header[field] {
+			media, params, err := mime.ParseMediaType(raw)
+			if err != nil || params["filename"] != "" || params["name"] != "" {
+				return false
+			}
+			if field == "Content-Disposition" && media != "inline" {
+				return false
+			}
+			if field == "Content-Type" && media != "text/plain" && media != "text/html" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func partPath(path []int) string {
 	p := []string{}
 	for _, v := range path {
@@ -143,7 +205,9 @@ func getContent(ctx context.Context, c *connection, a domain.Account, folder str
 	out := domain.Content{Message: summary(a, folder, validity, buf), Attachments: []domain.Attachment{}}
 	parts, atts := bodyParts(buf.BodyStructure, out.ID)
 	if attachments {
-		out.Attachments = atts
+		for _, att := range atts {
+			out.Attachments = append(out.Attachments, att.Attachment)
+		}
 	}
 	header, err := fetchSection(ctx, c, uid, &imaplib.FetchItemBodySection{Specifier: imaplib.PartSpecifierHeader, Peek: true, Partial: &imaplib.SectionPartial{Size: 64 * 1024}})
 	if err != nil {
@@ -181,6 +245,9 @@ func getContent(ctx context.Context, c *connection, a domain.Account, folder str
 		h, e := fetchSection(ctx, c, uid, &imaplib.FetchItemBodySection{Part: path, Specifier: mimeSpec, Peek: true, Partial: &imaplib.SectionPartial{Size: 16 * 1024}})
 		if e != nil {
 			return out, e
+		}
+		if !inlineTextHeader(h) {
+			continue
 		}
 		maxEncoded := min(512*1024, (MaxSource-total-len(h)-4)/4*4)
 		if maxEncoded <= 0 {
@@ -288,6 +355,9 @@ func fetchPreview(ctx context.Context, c *connection, uid uint32, buf *imapclien
 	h, e := fetchSection(ctx, c, uid, &imaplib.FetchItemBodySection{Part: path, Specifier: mimeSpec, Peek: true, Partial: &imaplib.SectionPartial{Size: 16 * 1024}})
 	if e != nil {
 		return "", e
+	}
+	if !inlineTextHeader(h) {
+		return "", nil
 	}
 	b, e := fetchSection(ctx, c, uid, &imaplib.FetchItemBodySection{Part: path, Specifier: spec, Peek: true, Partial: &imaplib.SectionPartial{Size: 4096}})
 	if e != nil {

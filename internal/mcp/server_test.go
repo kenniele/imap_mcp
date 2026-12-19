@@ -145,7 +145,7 @@ func TestDiscoveryWithoutSession(t *testing.T) {
 				if err := json.Unmarshal(response.Body.Bytes(), &reply); err != nil {
 					t.Fatal(err)
 				}
-				if response.Code != http.StatusOK || len(reply.Error) != 0 || len(reply.Result.Tools) != 6 {
+				if response.Code != http.StatusOK || len(reply.Error) != 0 || len(reply.Result.Tools) != 7 {
 					t.Fatalf("sessionless discovery: status=%d error=%s tool_count=%d", response.Code, reply.Error, len(reply.Result.Tools))
 				}
 				for _, tool := range reply.Result.Tools {
@@ -255,7 +255,7 @@ func TestStreamableHTTPTools(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if len(listed.Tools) != 6 {
+	if len(listed.Tools) != 7 {
 		t.Fatalf("tool count=%d", len(listed.Tools))
 	}
 	for _, tool := range listed.Tools {
